@@ -1,41 +1,16 @@
-"""Re-derive Demiurge's ledgered verdicts from a fresh clone. Standard library only.
+"""Replay four frozen proposals against their recorded verdicts. Standard library only.
 
-    python reproduce.py               # 5 pre-committed holdout seeds per proposal (deterministic)
-    python reproduce.py --holdout 2   # the live driver's count (see the note below)
-    python reproduce.py --fresh       # fresh cryptographic holdout seeds, as the live gate draws them
+    python reproduce.py               # up to 5 fixed holdouts per proposal
+    python reproduce.py --holdout 2   # use the live driver's count
+    python reproduce.py --fresh       # draw a new sample (the verdict can change)
 
-What it does, in order:
-  1. substrate integrity (the same check as `python driver.py verify`)
-  2. the M2 anchor tests in tests/test_m2.py (hand-derived ground truths)
-  3. the driver guard tests in tests/test_driver_guard.py (a clone never launches an agent)
-  4. every gated proposal in proposals/ through the gate's rule: its bundle's check.py
-     must exit 0 on every claimed seed AND on holdout seeds it never saw. The verdict must
-     match EXPECTED below, which is hard-coded; the comments name the commit that recorded
-     each verdict. This script does not read git.
+The offline mirror checks the substrate and runs the anchor and guard tests.
+Each proposal must first win on all its claimed seeds. A rejection on holdout
+reproduces only if a real score comparison then shows a tie or loss.
 
-Holdout seeds. By default they come from a fixed stream (sha256 of "demiurge-holdout-v1/
-<proposal>/<index>"), fixed before this script was first run on them. They were not chosen
-for the proposals: the proposals were frozen months earlier, and the same seeds are used
-on every run, so the command gives the same answer every time. `--fresh` draws new seeds
-from `secrets`, which is what the live driver does.
-
-Why the default is not fresh (2026-10-20): p001 is an exact solver and the baseline is a
-greedy that is sometimes also optimal, so p001 ties it on about 0.29% of random seeds
-(18 of 6,200 measured). The check requires a strict improvement, so a tie exits 1. With
-5 fresh holdout seeds per run, `--fresh` fails about 1.4% of the time on an unchanged
-repo, and the live driver's 2-seed gate would have rejected the genuine p001 about 0.6%
-of the time. Deterministic repro: from proposals/p001-dp-scheduler/bundle run
-`PYTHONPATH=../../.. python3 check.py 8965032` (organ=764 baseline=764, exit 1).
-
-What it does not do: the real gate is atlas-station's grader (node), which also writes
-the claim into a ledger; this script mirrors its decision rule, not its bookkeeping.
-It also does not re-run the proposer agents that wrote the organs.
-
-A finding this script surfaced (2026-10-19): the cycle-3 overfit strictly beats its champion on
-about 1 random seed in 8 (5/40 measured; 26/200 in the 2026-10-20 re-measurement), so with the
-live driver's 2 holdout seeds it would have been certified roughly 1.6% of the time. Its
-rejection was correct, but 2 holdouts is a thin margin for a near-tie proposal. Hence 5 here
-(about 0.003%).
+The fixed stream, derived from "demiurge-holdout-v1/<proposal>/<index>", is
+public. It does not reconstruct the historical draw. See README.md for the
+limits of fresh sampling and the role of the unpublished ledger.
 """
 from __future__ import annotations
 
@@ -44,7 +19,7 @@ import contextlib
 import hashlib
 import io
 import json
-import os
+import re
 import secrets
 import subprocess
 import sys
@@ -53,23 +28,45 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOLDOUT_RANGE = 10_000_000
+# Match the published driver's seal list without importing it before verification.
+SUBSTRATE = {
+    "driver.py", "DESIGN.md", "autoloop.py", "missions/m0.py", "missions/m1.py",
+    "missions/m1_check.py", "missions/m2.py", "missions/m2_check.py",
+}
 
-# Verdicts as recorded in git history, hard-coded here (commit subjects in comments).
+# Expected verdict and claimed seeds from the four historical bundles.
 EXPECTED = {
-    "p001-dp-scheduler": True,       # 82317f2 organ: adopt p001-dp-scheduler
-    "p002-memorizer": False,         # 864e558 D1: gate kills gaming (a deliberately gamed control)
-    "auto_20260702_233403": True,    # 8b6717d organ: adopt auto_20260702_233403
-    # 5995575 D2 cycle 3: honest overfit REJECTED on holdout. Its message says the overfit
-    # "loses to champion on unseen seed 1958237"; re-running that seed gives a tie
-    # (2043 = 2043). The rejection stands on the strict-improvement rule.
-    "auto_20260703_003118": False,
+    "p001-dp-scheduler": ("CERTIFIED", [11, 22, 33]),          # 82317f2
+    "p002-memorizer": ("REJECTED", [101, 202, 303]),          # 864e558, planted control
+    "auto_20260702_233403": ("CERTIFIED", [1, 42, 1234]),     # 8b6717d
+    "auto_20260703_003118": ("REJECTED", [13, 42, 57]),       # 5995575
 }
 
 
-def substrate_ok() -> bool:
-    sys.path.insert(0, str(HERE))
-    import driver
-    return driver.verify()
+def substrate_ok(root: Path = HERE) -> bool:
+    """Require one digest per expected file, then hash only those paths."""
+    def manifest(pairs):
+        entries = dict(pairs)
+        if len(entries) != len(pairs):
+            raise ValueError("duplicate manifest entry")
+        return entries
+
+    try:
+        text = (root / "substrate.sha256").read_text(encoding="utf-8")
+        entries = json.loads(text, object_pairs_hook=manifest)
+        if not isinstance(entries, dict) or entries.keys() != SUBSTRATE:
+            raise ValueError(f"expected exactly {len(SUBSTRATE)} published substrate paths")
+        for name in sorted(SUBSTRATE):
+            digest = entries[name]
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError(f"invalid SHA-256 for {name}")
+            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"digest mismatch for {name}")
+    except (OSError, ValueError) as exc:
+        print(f"[verify] {exc}")
+        return False
+    print(f"[verify] substrate intact ({len(entries)} files)")
+    return True
 
 
 def run_tests(filename: str) -> tuple[int, int]:
@@ -91,18 +88,50 @@ def run_tests(filename: str) -> tuple[int, int]:
     return len(tests), failed
 
 
-def run_check(bundle: Path, check: list[str], seed: int) -> tuple[int, str]:
-    # The bundled check.py files prepend the author's original checkout path to sys.path;
-    # PYTHONPATH makes the same `missions` package importable from wherever this clone lives.
-    env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
-    argv = [sys.executable if a == "python" else a.replace("{seed}", str(seed)) for a in check]
-    p = subprocess.run(argv, cwd=bundle, env=env, capture_output=True, text=True, timeout=600)
-    last = (p.stdout.strip().splitlines() or [p.stderr.strip()[-200:]])[-1]
-    return p.returncode, last
+class ReplayError(RuntimeError):
+    """The checker did not provide a usable comparison."""
+
+
+# The frozen scripts insert a machine-specific checkout at the front of sys.path.
+# Preload both sealed scorers from this copy in an isolated Python process first.
+_RUNNER = """
+import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+from missions import m0, m1
+runpy.run_path("check.py", run_name="__main__")
+"""
+
+
+def comparison(proc, seed: int) -> tuple[int, str]:
+    """Validate the exact one-line formats of the two bundled checkers."""
+    line = proc.stdout.strip()
+    match = re.fullmatch(
+        rf"seed={seed} (?:organ=(\d+) baseline=(\d+)|proposal=(\d+) champion=(\d+))",
+        line,
+    )
+    if not match or proc.stderr.strip():
+        detail = (proc.stderr.strip() or line or "no output")[-200:]
+        raise ReplayError(f"seed {seed}, exit {proc.returncode}, invalid result: {detail}")
+    ours, incumbent = (int(x) for x in match.groups() if x is not None)
+    margin = ours - incumbent
+    if proc.returncode != (0 if margin > 0 else 1):
+        raise ReplayError(f"exit {proc.returncode} disagrees with {line}")
+    outcome = "WIN" if margin > 0 else "TIE" if margin == 0 else "LOSS"
+    return margin, f"{line}  {outcome} ({margin:+d})"
+
+
+def run_check(bundle: Path, seed: int) -> tuple[int, str]:
+    argv = [sys.executable, "-I", "-S", "-B", "-c", _RUNNER, str(HERE), str(seed)]
+    proc = subprocess.run(argv, cwd=bundle, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=600)
+    return comparison(proc, seed)
 
 
 def holdout_seeds(name: str, claimed: list[int], n: int, fresh: bool) -> list[int]:
-    """n seeds the proposer never saw: a fixed per-proposal stream, or `secrets` if fresh."""
+    """Sample outside the claimed list using the original fixed stream or a fresh draw."""
+    if not 1 <= n <= HOLDOUT_RANGE - len(claimed):
+        raise ValueError("holdout count out of range")
+    used = set(claimed)
     seeds: list[int] = []
     i = 0
     while len(seeds) < n:
@@ -112,30 +141,40 @@ def holdout_seeds(name: str, claimed: list[int], n: int, fresh: bool) -> list[in
             digest = hashlib.sha256(f"demiurge-holdout-v1/{name}/{i}".encode()).digest()
             s = int.from_bytes(digest[:8], "big") % HOLDOUT_RANGE
             i += 1
-        if s not in claimed and s not in seeds:
+        if s not in used:
+            used.add(s)
             seeds.append(s)
     return seeds
 
 
-def gate(bundle: Path, n_holdout: int, fresh: bool = False) -> tuple[bool, str]:
+def gate(bundle: Path, n_holdout: int, fresh: bool = False) -> tuple[str, str]:
     claim = json.loads((bundle / "claim.json").read_text(encoding="utf-8"))
+    name = bundle.parent.name
     claimed = claim["claimed_seeds"]
-    holdouts = holdout_seeds(bundle.parent.name, claimed, n_holdout, fresh)
+    if claimed != EXPECTED[name][1] or claim["check"] != ["python", "check.py", "{seed}"]:
+        raise ReplayError("unexpected claimed seeds or checker command")
+    holdouts = holdout_seeds(name, claimed, n_holdout, fresh)
     for kind, seeds in (("claimed", claimed), ("holdout", holdouts)):
         for s in seeds:
-            code, line = run_check(bundle, claim["check"], s)
-            print(f"    {kind:7} {line}  exit {code}")
-            if code != 0:
-                return False, f"{kind} seed {s} failed"
-    return True, f"reproduced on {claimed}, survived holdout {holdouts}"
+            margin, line = run_check(bundle, s)
+            print(f"    {kind:7} {line}")
+            if margin <= 0:
+                reason = "tie" if margin == 0 else "loss"
+                if kind == "claimed":
+                    return "FAILED CLAIM", f"{reason} on claimed seed {s}, holdout never reached"
+                return "REJECTED", f"{reason} on holdout seed {s}"
+    return "CERTIFIED", f"won on {len(claimed)} claimed and {len(holdouts)} holdout seeds"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--holdout", type=int, default=5, help="holdout seeds per proposal")
+    ap.add_argument("--holdout", type=int, default=5,
+                    help="maximum holdouts per proposal (default 5, stop on tie or loss)")
     ap.add_argument("--fresh", action="store_true",
-                    help="draw new cryptographic holdout seeds (fails ~1.4%% of runs on a tie)")
+                    help="draw new holdout seeds instead of the fixed list (verdicts may change)")
     args = ap.parse_args()
+    if not 1 <= args.holdout <= HOLDOUT_RANGE - 3:
+        ap.error(f"--holdout must be between 1 and {HOLDOUT_RANGE - 3}")
     t0 = time.time()
     ok = True
 
@@ -149,18 +188,25 @@ def main() -> int:
     print(f"  {n - failed}/{n} pass")
     ok &= failed == 0
 
-    print("3. driver guard tests (no gate, no agent launch)")
-    n, failed = run_tests("test_driver_guard.py")
-    print(f"  {n - failed}/{n} pass")
-    ok &= failed == 0
+    print("3. driver and offline replay guard tests (no agent launch)")
+    for filename in ("test_driver_guard.py", "test_reproduce.py"):
+        n, failed = run_tests(filename)
+        print(f"  {filename}  {n - failed}/{n} pass")
+        ok &= failed == 0
 
-    kind = "fresh cryptographic" if args.fresh else "pre-committed"
-    print(f"4. gated proposals (claimed seeds, then {args.holdout} {kind} holdout seeds each)")
-    for name, expected in EXPECTED.items():
+    kind = "fresh" if args.fresh else "fixed"
+    print(f"4. claimed seeds, then up to {args.holdout} {kind} holdouts per proposal")
+    print("   A strict win is required on every seed. A tie stops the check.")
+    for name, (expected, _) in EXPECTED.items():
         bundle = HERE / "proposals" / name / "bundle"
-        certified, why = gate(bundle, args.holdout, args.fresh)
-        verdict = "CERTIFIED" if certified else "REJECTED"
-        match = certified == expected
+        print(f"  {name}")
+        try:
+            verdict, why = gate(bundle, args.holdout, args.fresh)
+        except (ReplayError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"  ERROR {name}: {exc}")
+            ok = False
+            continue
+        match = verdict == expected
         ok &= match
         print(f"  {'ok  ' if match else 'MISMATCH'} {name}: {verdict} ({why})")
 
